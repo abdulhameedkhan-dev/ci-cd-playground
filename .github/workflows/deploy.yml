@@ -1,0 +1,122 @@
+name: Deploy
+
+# Step 2 of the pipeline: deploy by itself after CI passes on main. No manual step.
+# Safety pattern:
+#   - starts only from a successful CI run of a PUSH to main (a merged PR), never from a PR run;
+#   - a gate checks that the commit is still the newest on main and that its CI passed;
+#   - a repository variable DEPLOY_ENABLED is the on/off switch;
+#   - manual runs (Actions -> Deploy -> Run workflow) are allowed only from main, for the repo owner;
+#   - one deploy at a time (concurrency), never cancelled half-way;
+#   - after deploying, it checks the live site really serves the new commit.
+# The target here is GitHub Pages (free, no secrets). For a real site the "deploy" job calls the
+# hosting provider's deploy hook instead, with the hook URL kept as an Environment secret.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Verify CI and current main
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - name: Require green CI for the exact commit at the top of main
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$head" != "$EXPECTED_SHA" ]]; then
+            echo "::error::$EXPECTED_SHA is no longer the top of main. The newer commit deploys after its own CI."
+            exit 1
+          fi
+          conclusion="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$EXPECTED_SHA" -f per_page=1 \
+            --jq '.workflow_runs[0].conclusion')"
+          if [[ "$conclusion" != "success" ]]; then
+            echo "::error::CI for $EXPECTED_SHA is '$conclusion', not success."
+            exit 1
+          fi
+          echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
+          echo "Verified: CI passed for $EXPECTED_SHA, the top of main."
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The environment can be limited to the main branch and can require a reviewer
+    # (Settings -> Environments). Secrets for a real host would live here.
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          ref: ${{ needs.gate.outputs.sha }}      # deploy exactly the commit CI tested
+          persist-credentials: false
+      - name: Build (stamp the commit into the page)
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          mkdir -p _site && cp -R site/. _site/
+          sed -i "s/__BUILD_SHA__/${SHA}/" _site/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy
+        id: pages
+        uses: actions/deploy-pages@v4
+
+  verify:
+    name: Check the live site serves the new commit
+    needs: [gate, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Health check
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+          URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 10 "$URL?nocache=$i" | grep -q "$SHA"; then
+              echo "Live site serves $SHA."; exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Live site does not show $SHA after 5 minutes."; exit 1

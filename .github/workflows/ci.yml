@@ -1,0 +1,29 @@
+name: CI
+
+# Step 1 of the pipeline. One check, "checks", runs on every pull request to main and on every push to main.
+# Branch protection on main requires this check to be green before a PR can merge.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# A new push to a PR cancels that PR's older run. Pushes to main are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Least privilege: CI only reads the code.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0, pinned to its commit
+      - name: Run checks
+        run: bash scripts/check.sh
